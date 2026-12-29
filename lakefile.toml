@@ -1,0 +1,21 @@
+name = "ampl"
+defaultTargets = ["multmip1", "multmip3", "steelpl2", "transp3", "sched"]
+
+[[lean_lib]]
+name = "AMPL"
+
+[[lean_exe]]
+name = "multmip1"
+root = "Examples.Multmip1"
+[[lean_exe]]
+name = "multmip3"
+root = "Examples.Multmip3"
+[[lean_exe]]
+name = "steelpl2"
+root = "Examples.Steelpl2"
+[[lean_exe]]
+name = "transp3"
+root = "Examples.Transp3"
+[[lean_exe]]
+name = "sched"
+root = "Examples.Sched"
