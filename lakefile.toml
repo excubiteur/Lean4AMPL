@@ -1,5 +1,5 @@
 name = "ampl"
-defaultTargets = ["multmip1", "multmip3", "steelpl2", "transp3", "sched"]
+defaultTargets = ["multmip1", "multmip3", "steelpl2", "transp3", "sched", "units"]
 
 [[lean_lib]]
 name = "AMPL"
@@ -19,3 +19,7 @@ root = "Examples.Transp3"
 [[lean_exe]]
 name = "sched"
 root = "Examples.Sched"
+
+[[lean_exe]]
+name = "units"
+root = "Tests.Units"

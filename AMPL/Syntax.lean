@@ -1,5 +1,5 @@
 import Lean
-import AMPL.Core
+import AMPL.Units
 
 /-! AMPL's model language as Lean syntax. -/
 namespace AMPL
@@ -34,26 +34,32 @@ syntax ">=" : amplRel
 syntax "=" : amplRel
 
 declare_syntax_cat amplStmt (behavior := symbol)
+syntax &"unit" ident ";" : amplStmt
 syntax &"set" ident ";" : amplStmt
 syntax &"set" ident " := " amplBinder ";" : amplStmt
 syntax &"set" ident &"within" "{" ident "," ident "}" ";" : amplStmt
 syntax &"set" ident "{" ident "}" &"within" ident ";" : amplStmt
-syntax &"param" ident (amplIndexing)? amplAttr* (&"default" term:66)? ";" : amplStmt
-syntax &"var" ident (amplIndexing)? amplAttr* ";" : amplStmt
+syntax &"param" ident (amplIndexing)? (" [" term "]")? amplAttr* (&"default" term:66)? ";" : amplStmt
+syntax &"var" ident (amplIndexing)? (" [" term "]")? amplAttr* ";" : amplStmt
 syntax &"check" (amplIndexing)? ": " term:51 amplRel term:51 ";" : amplStmt
-syntax &"minimize" ident ": " term ";" : amplStmt
-syntax &"maximize" ident ": " term ";" : amplStmt
+syntax &"minimize" ident (" [" term "]")? ": " term ";" : amplStmt
+syntax &"maximize" ident (" [" term "]")? ": " term ";" : amplStmt
 syntax &"subject" &"to" ident (amplIndexing)? ": " term:51 amplRel term:51 ";" : amplStmt
 
 scoped syntax:66 "sum " amplIndexing ppSpace term:67 : term
 scoped syntax:max (priority := high) term:max noWs "[" term,+ "]" : term
 scoped syntax:max "<<" term:76,+ ";" term:76,+ ">>" ppSpace term:max : term
+/-- A number with a unit, e.g. `100000 [USD/h]`. -/
+scoped syntax:max num " [" term "]" : term
+scoped syntax:max scientific " [" term "]" : term
 /-- `loop` over an indexing expression, inside a `do` block. -/
 syntax (name := boundSlice) "amplSlice% " ident ident ident : term
 
 macro_rules
   | `($a[$is,*]) => is.getElems.foldlM (β := Term) (fun f i => `($f $i)) ⟨a⟩
-  | `(<< $bs,* ; $ss,* >> $x) => `(AMPL.piecewise [$bs,*] [$ss,*] $x)
+  | `(<< $bs,* ; $ss,* >> $x) => `(AMPL.quantityPiecewise [$bs,*] [$ss,*] $x)
+  | `($n:num [$u]) => `(AMPL.tag $u (OfNat.ofNat $n : Float))
+  | `($n:scientific [$u]) => `(AMPL.tag $u ($n : Float))
 
 /-- `(i,j) in LINKS`: a name already bound selects a slice, as in AMPL. -/
 @[term_elab boundSlice] def elabSlice : TermElab := fun stx type? => do
@@ -162,9 +168,24 @@ private def relation : TSyntax `amplRel → MacroM Term
   | `(amplRel| =) => `(AMPL.Rel.eq)
   | _ => Macro.throwUnsupported
 
-private def statement (s : TSyntax `amplStmt) : MacroM (Array (TSyntax `doElem)) := do
+private def nthPrime (i : Nat) : Nat :=
+  let primes := (List.range 1000).filter fun n =>
+    n ≥ 2 && (List.range (n - 2)).all fun k => n % (k + 2) != 0
+  primes.getD i 0
+
+/-- The unit of a declaration; without `[...]` it is dimensionless. -/
+private def unitTerm (u : Option Term) : MacroM Term :=
+  match u with
+  | some u => pure u
+  | none => `(AMPL.one)
+
+private def statement (units : Array String) (s : TSyntax `amplStmt) : MacroM (Array (TSyntax `doElem)) := do
   let str (i : Ident) : StrLit := quote i.getId.toString
   match s with
+  | `(amplStmt| unit $n:ident ;) =>
+    let some i := units.findIdx? (· == n.getId.toString) | Macro.throwUnsupported
+    let prime : NumLit := quote (nthPrime i)
+    return #[← `(doElem| let $n:ident : AMPL.Q (AMPL.Dim.base $(str n) $prime) Float := ⟨1⟩)]
   | `(amplStmt| set $n:ident ;) =>
     return #[← `(doElem| let $n:ident ← AMPL.getSet $(str n))]
   | `(amplStmt| set $n:ident := $r:amplBinder ;) =>
@@ -174,9 +195,10 @@ private def statement (s : TSyntax `amplStmt) : MacroM (Array (TSyntax `doElem))
     return #[← `(doElem| let $n:ident ← AMPL.getPairs $(str n) $a $b)]
   | `(amplStmt| set $n:ident {$i:ident} within $w:ident ;) =>
     return #[← `(doElem| let $n:ident ← AMPL.indexedSet $(str n) $i $w)]
-  | `(amplStmt| param $n:ident $[$ix:amplIndexing]? $attrs:amplAttr* $[default $d:term]? ;) =>
+  | `(amplStmt| param $n:ident $[$ix:amplIndexing]? $[[$u:term]]? $attrs:amplAttr* $[default $d:term]? ;) =>
+    let unit ← unitTerm u
     let doms ← domains ix
-    let dflt ← match d with | some d => `(some $d) | none => `(none)
+    let dflt ← match d with | some d => `(some (AMPL.strip $unit $d)) | none => `(none)
     let ar ← arity doms
     let table := mkIdentFrom n (n.getId.appendAfter "_table")
     let fetch ← `(doElem| let $table:ident ← AMPL.getTable $(str n) $ar $dflt)
@@ -189,50 +211,53 @@ private def statement (s : TSyntax `amplStmt) : MacroM (Array (TSyntax `doElem))
           AMPL.require (($table).1.contains $key || ($table).2.isSome)
             ("no value for " ++ AMPL.label $(str n) $key)
           $full:ident := ($full).insert $key (($table).1.getD $key (($table).2.getD 0)))
-    let value ← curried doms fun key => `((($vals).getD $key (0.0/0.0)))
+    let value ← curried doms fun key => `(AMPL.tag $unit (($vals).getD $key (0.0/0.0)))
     let mut out := #[fetch, ← `(doElem| let mut $full:ident : AMPL.Table := {}), fill,
       ← `(doElem| let $vals:ident := $full), ← `(doElem| let $n:ident := $value)]
     for a in attrs do
       out := out.push (← loops ix fun keys => do
-        let at_ ← `((($vals).getD $(← joined keys) (0.0/0.0)))
+        let at_ ← `(AMPL.tag $unit (($vals).getD $(← joined keys) (0.0/0.0)))
         let ok ← match unattr a with
           | `(amplBound| >= $e) => `(decide ($at_ ≥ $e))
           | `(amplBound| <= $e) => `(decide ($at_ ≤ $e))
           | `(amplBound| > $e) => `(decide ($at_ > $e))
-          | `(amplBound| integer) => `($at_ == Float.floor $at_)
+          | `(amplBound| integer) => `(($at_).val == Float.floor ($at_).val)
           | `(amplBound| binary) => `($at_ == 0 || $at_ == 1)
           | _ => Macro.throwUnsupported
         `(doElem| AMPL.require $ok
             ("restriction violated: " ++ AMPL.label $(str n) $(← joined keys))))
     return out
-  | `(amplStmt| var $n:ident $[$ix:amplIndexing]? $attrs:amplAttr* ;) =>
+  | `(amplStmt| var $n:ident $[$ix:amplIndexing]? $[[$u:term]]? $attrs:amplAttr* ;) =>
+    let unit ← unitTerm u
     let doms ← domains ix
     let value ← curried doms fun key =>
-      `(AMPL.LinExpr.var (AMPL.label $(str n) $key))
-    let mut lo ← `((-1.0/0.0 : Float))
-    let mut hi ← `((1.0/0.0 : Float))
+      `(AMPL.tag $unit (AMPL.LinExpr.var (AMPL.label $(str n) $key)))
+    let mut lo ← `(none)
+    let mut hi ← `(none)
     let mut int ← `(false)
     for a in attrs do
       match unattr a with
-      | `(amplBound| >= $e) => lo := e
-      | `(amplBound| <= $e) => hi := e
+      | `(amplBound| >= $e) => lo ← `(some $e)
+      | `(amplBound| <= $e) => hi ← `(some $e)
       | `(amplBound| integer) => int ← `(true)
-      | `(amplBound| binary) => lo ← `((0 : Float)); hi ← `((1 : Float)); int ← `(true)
+      | `(amplBound| binary) => lo ← `(some 0); hi ← `(some (AMPL.tag $unit (1 : Float))); int ← `(true)
       | _ => Macro.throwUnsupported
     let add ← loops ix fun keys => do
-      `(doElem| AMPL.addColumn (AMPL.label $(str n) $(← joined keys)) $lo $hi $int)
+      `(doElem| AMPL.column $unit (AMPL.label $(str n) $(← joined keys)) $lo $hi $int)
     return #[← `(doElem| let $n:ident := $value), add]
   | `(amplStmt| check $[$ix:amplIndexing]? : $l $r:amplRel $e ;) =>
     let rel ← relation r
-    return #[← loops ix fun _ => `(doElem| AMPL.require (AMPL.holds $l $rel $e) "check failed")]
-  | `(amplStmt| minimize $_:ident : $e ;) =>
-    return #[← `(doElem| AMPL.setObjective false $e)]
-  | `(amplStmt| maximize $_:ident : $e ;) =>
-    return #[← `(doElem| AMPL.setObjective true $e)]
+    return #[← loops ix fun _ => `(doElem| AMPL.require (AMPL.checkRel $l $rel $e) "check failed")]
+  | `(amplStmt| minimize $_:ident $[[$u:term]]? : $e ;) =>
+    let e ← match u with | some u => `(AMPL.expect $u $e) | none => pure e
+    return #[← `(doElem| AMPL.setObjective false ($e).val)]
+  | `(amplStmt| maximize $_:ident $[[$u:term]]? : $e ;) =>
+    let e ← match u with | some u => `(AMPL.expect $u $e) | none => pure e
+    return #[← `(doElem| AMPL.setObjective true ($e).val)]
   | `(amplStmt| subject to $n:ident $[$ix:amplIndexing]? : $l $r:amplRel $e ;) =>
     let rel ← relation r
     return #[← loops ix fun keys => do
-      `(doElem| AMPL.addRow (AMPL.label $(str n) $(← joined keys)) $l $rel $e)]
+      `(doElem| AMPL.constrain (AMPL.label $(str n) $(← joined keys)) $l $rel $e)]
   | _ => Macro.throwUnsupported
 
 scoped syntax (name := modelCmd) "model " ident " where" amplStmt* : command
@@ -240,7 +265,12 @@ scoped syntax (name := modelCmd) "model " ident " where" amplStmt* : command
 macro_rules
   | `(model $name where $stmts*) => do
     let mut body : Array (TSyntax `doElem) := #[]
-    for s in stmts do body := body ++ (← statement s)
+    let units := stmts.filterMap fun s => match s with
+      | `(amplStmt| unit $n:ident ;) => some n.getId.toString
+      | _ => none
+    unless units.toList.eraseDups.length == units.size do
+      Macro.throwError "a unit is declared twice"
+    for s in stmts do body := body ++ (← statement units s)
     body := body.push (← `(doElem| pure ()))
     `(def $name : AMPL.Model := do $[$body:doElem]*)
 

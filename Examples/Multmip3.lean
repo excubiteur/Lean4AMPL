@@ -2,24 +2,27 @@ import AMPL
 open AMPL
 
 model multmip3 where
+  unit ton;
+  unit USD;
+
   set ORIG;
   set DEST;
   set PROD;
 
-  param supply {ORIG, PROD} >= 0;
-  param demand {DEST, PROD} >= 0;
+  param supply {ORIG, PROD} [ton] >= 0;
+  param demand {DEST, PROD} [ton] >= 0;
   check {p in PROD}: sum {i in ORIG} supply[i,p] = sum {j in DEST} demand[j,p];
 
-  param limit {ORIG, DEST} >= 0;
-  param minload >= 0;
+  param limit {ORIG, DEST} [ton] >= 0;
+  param minload [ton] >= 0;
   param maxserve integer > 0;
-  param vcost {ORIG, DEST, PROD} >= 0;
-  param fcost {ORIG, DEST} >= 0;
+  param vcost {ORIG, DEST, PROD} [USD/ton] >= 0;
+  param fcost {ORIG, DEST} [USD] >= 0;
 
-  var Trans {ORIG, DEST, PROD} >= 0;
+  var Trans {ORIG, DEST, PROD} [ton] >= 0;
   var Use {ORIG, DEST} binary;
 
-  minimize Total_Cost:
+  minimize Total_Cost [USD]:
     sum {i in ORIG, j in DEST, p in PROD} vcost[i,j,p] * Trans[i,j,p]
     + sum {i in ORIG, j in DEST} fcost[i,j] * Use[i,j];
 
