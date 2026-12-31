@@ -126,6 +126,12 @@ model perMember where
   param a {k in K} [cur[k]];
   maximize Z [USD]: sum {k in K} a[k];
 
+-- a pair slice needs members of the right sets
+#rejects model m where
+  set ORIG; set DEST; set LINKS within {ORIG, DEST};
+  var x {(i,j) in LINKS} >= 0;
+  subject to C {j in DEST}: sum {(j,k) in LINKS} x[j,k] <= 1;
+
 def main : IO Unit := do
   let data := Data.parse "set P := a; param rate := a 2; param price := a 3; param fx := 1.35;
     param hours := 10; param share := a 1;"

@@ -8,6 +8,9 @@ structure Idx (s : String) where
   name : String
   deriving BEq, Inhabited
 
+/-- Both must belong to the same set, or this does not type check. -/
+def sameMember (a b : Idx s) : Bool := a.name == b.name
+
 structure ASet (s : String) where
   elems : List (Idx s)
 

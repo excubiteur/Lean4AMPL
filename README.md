@@ -94,9 +94,14 @@ applied to another's quantity, apples cannot be added to grams of rice, and
 revenue cannot skip the exchange rate. `Tests/Units.lean` checks that such
 models are rejected. A new product or country is only new data.
 
-`uom[p]` is an opaque dimension, so `canon%` (in `AMPL/Syntax.lean`) cancels it
-symbolically while elaborating. That step is trusted: the kernel does not check
-the cancellation. Fixed units are handled as before.
+`uom[p]` is an opaque dimension, known only to be a fraction of positive numbers
+in lowest terms. `canon%` (in `AMPL/Syntax.lean`) finds the cancelled form and
+proves it equal to the original. The kernel checks that proof, so a mistake in
+`canon%` stops the build instead of mixing units. Fixed units are handled as
+before.
+
+Sets are types: a member of `ORIG` cannot be used where one of `DEST` belongs,
+including when slicing a set of pairs.
 
 Open ends: a per-member unit needs binders of the form `i in S` and takes no
 `default`, and its mismatch errors are harder to read than those for fixed units.

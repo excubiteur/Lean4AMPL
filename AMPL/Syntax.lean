@@ -29,6 +29,32 @@ private def canonical (d : Expr) : MetaM Expr := do
   let some first := parts[0]? | return mkConst ``Dim.one
   (parts.extract 1 parts.size).foldlM (fun a b => mkAppM ``Dim.mul #[a, b]) first
 
+/-- The value of a unit, with a proof of `Dim.Is` for it. -/
+private partial def evaluate (d : Expr) : MetaM Expr := do
+  match d.consumeMData.getAppFnArgs with
+  | (``Dim.mul, #[a, b]) => mkAppM ``Dim.Is.mul #[← evaluate a, ← evaluate b]
+  | (``Dim.inv, #[a]) => mkAppM ``Dim.Is.inv #[← evaluate a]
+  | (``Dim.one, #[]) => return mkConst ``Dim.Is.one
+  | (``Dim.member, #[family, key]) => mkAppM ``Dim.Is.member #[family, key]
+  | (``Dim.base, #[name, prime]) =>
+    mkAppM ``Dim.Is.base #[name, ← mkDecideProof (← mkAppM ``LT.lt #[mkNatLit 0, prime])]
+  | _ => throwError "cannot cancel the unit {d}"
+
+/-- A kernel-checkable proof that two ways of writing a unit agree. -/
+private def proveSame (d e : Expr) : TermElabM Expr := do
+  let left ← evaluate d
+  let right ← evaluate e
+  let values (proof : Expr) : MetaM (Expr × Expr) := do
+    let type ← instantiateMVars (← inferType proof)
+    let #[_, n, m] := type.getAppArgs | throwError "unexpected unit proof"
+    return (n, m)
+  let (n, m) ← values left
+  let (n', m') ← values right
+  let goal ← mkEq (← mkMul n m') (← mkMul n' m)
+  let same ← elabTermEnsuringType (← `(by ac_rfl)) (some goal)
+  synthesizeSyntheticMVars
+  mkAppM ``Dim.Is.unique #[left, right, ← instantiateMVars same]
+
 syntax (name := canonUnit) "canon% " term:max : term
 
 @[term_elab canonUnit] def elabCanon : TermElab := fun stx type? => do
@@ -39,7 +65,9 @@ syntax (name := canonUnit) "canon% " term:max : term
   let e ← match type.consumeMData.getAppFnArgs with
     | (``AMPL.Q, #[d, _]) =>
       if d.hasExprMVar || (d.find? (·.isConstOf ``Dim.member)).isNone then pure e
-      else mkAppM ``AMPL.recast #[← canonical d, e]
+      else
+        let canon ← canonical d
+        mkAppM ``AMPL.recast #[canon, e, ← proveSame d canon]
     | _ => pure e
   ensureHasType type? e
 
@@ -115,9 +143,9 @@ macro_rules
     let lctx ← getLCtx
     let mut list ← `(AMPL.Pairs.elems $set)
     if (lctx.findFromUserName? i.getId).isSome then
-      list ← `(List.filter (fun p => AMPL.Key.key p.1 == AMPL.Key.key $i) $list)
+      list ← `(List.filter (fun p => AMPL.sameMember p.1 $i) $list)
     if (lctx.findFromUserName? j.getId).isSome then
-      list ← `(List.filter (fun p => AMPL.Key.key p.2 == AMPL.Key.key $j) $list)
+      list ← `(List.filter (fun p => AMPL.sameMember p.2 $j) $list)
     elabTerm list type?
   | _ => throwUnsupportedSyntax
 

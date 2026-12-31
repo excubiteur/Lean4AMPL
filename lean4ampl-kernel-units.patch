@@ -1,0 +1,230 @@
+From d5913a9df853bcc2e8f1f8dfd6cf7fffbcb35b18 Mon Sep 17 00:00:00 2001
+From: c <c@c>
+Date: Thu, 31 Dec 2026 20:58:53 +0000
+Subject: [PATCH] Kernel-checked unit cancellation; typed pair slices
+
+---
+ AMPL/Core.lean   |  3 ++
+ AMPL/Syntax.lean | 34 ++++++++++++++++++--
+ AMPL/Units.lean  | 83 ++++++++++++++++++++++++++++++++++++++++++++----
+ README.md        | 11 +++++--
+ Tests/Units.lean |  6 ++++
+ 5 files changed, 125 insertions(+), 12 deletions(-)
+
+diff --git a/AMPL/Core.lean b/AMPL/Core.lean
+index c9e802d..09d42cd 100644
+--- a/AMPL/Core.lean
++++ b/AMPL/Core.lean
+@@ -8,6 +8,9 @@ structure Idx (s : String) where
+   name : String
+   deriving BEq, Inhabited
+ 
++/-- Both must belong to the same set, or this does not type check. -/
++def sameMember (a b : Idx s) : Bool := a.name == b.name
++
+ structure ASet (s : String) where
+   elems : List (Idx s)
+ 
+diff --git a/AMPL/Syntax.lean b/AMPL/Syntax.lean
+index a48aa23..8b7222b 100644
+--- a/AMPL/Syntax.lean
++++ b/AMPL/Syntax.lean
+@@ -29,6 +29,32 @@ private def canonical (d : Expr) : MetaM Expr := do
+   let some first := parts[0]? | return mkConst ``Dim.one
+   (parts.extract 1 parts.size).foldlM (fun a b => mkAppM ``Dim.mul #[a, b]) first
+ 
++/-- The value of a unit, with a proof of `Dim.Is` for it. -/
++private partial def evaluate (d : Expr) : MetaM Expr := do
++  match d.consumeMData.getAppFnArgs with
++  | (``Dim.mul, #[a, b]) => mkAppM ``Dim.Is.mul #[← evaluate a, ← evaluate b]
++  | (``Dim.inv, #[a]) => mkAppM ``Dim.Is.inv #[← evaluate a]
++  | (``Dim.one, #[]) => return mkConst ``Dim.Is.one
++  | (``Dim.member, #[family, key]) => mkAppM ``Dim.Is.member #[family, key]
++  | (``Dim.base, #[name, prime]) =>
++    mkAppM ``Dim.Is.base #[name, ← mkDecideProof (← mkAppM ``LT.lt #[mkNatLit 0, prime])]
++  | _ => throwError "cannot cancel the unit {d}"
++
++/-- A kernel-checkable proof that two ways of writing a unit agree. -/
++private def proveSame (d e : Expr) : TermElabM Expr := do
++  let left ← evaluate d
++  let right ← evaluate e
++  let values (proof : Expr) : MetaM (Expr × Expr) := do
++    let type ← instantiateMVars (← inferType proof)
++    let #[_, n, m] := type.getAppArgs | throwError "unexpected unit proof"
++    return (n, m)
++  let (n, m) ← values left
++  let (n', m') ← values right
++  let goal ← mkEq (← mkMul n m') (← mkMul n' m)
++  let same ← elabTermEnsuringType (← `(by ac_rfl)) (some goal)
++  synthesizeSyntheticMVars
++  mkAppM ``Dim.Is.unique #[left, right, ← instantiateMVars same]
++
+ syntax (name := canonUnit) "canon% " term:max : term
+ 
+ @[term_elab canonUnit] def elabCanon : TermElab := fun stx type? => do
+@@ -39,7 +65,9 @@ syntax (name := canonUnit) "canon% " term:max : term
+   let e ← match type.consumeMData.getAppFnArgs with
+     | (``AMPL.Q, #[d, _]) =>
+       if d.hasExprMVar || (d.find? (·.isConstOf ``Dim.member)).isNone then pure e
+-      else mkAppM ``AMPL.recast #[← canonical d, e]
++      else
++        let canon ← canonical d
++        mkAppM ``AMPL.recast #[canon, e, ← proveSame d canon]
+     | _ => pure e
+   ensureHasType type? e
+ 
+@@ -115,9 +143,9 @@ macro_rules
+     let lctx ← getLCtx
+     let mut list ← `(AMPL.Pairs.elems $set)
+     if (lctx.findFromUserName? i.getId).isSome then
+-      list ← `(List.filter (fun p => AMPL.Key.key p.1 == AMPL.Key.key $i) $list)
++      list ← `(List.filter (fun p => AMPL.sameMember p.1 $i) $list)
+     if (lctx.findFromUserName? j.getId).isSome then
+-      list ← `(List.filter (fun p => AMPL.Key.key p.2 == AMPL.Key.key $j) $list)
++      list ← `(List.filter (fun p => AMPL.sameMember p.2 $j) $list)
+     elabTerm list type?
+   | _ => throwUnsupportedSyntax
+ 
+diff --git a/AMPL/Units.lean b/AMPL/Units.lean
+index 09eb04b..fac11bc 100644
+--- a/AMPL/Units.lean
++++ b/AMPL/Units.lean
+@@ -20,9 +20,80 @@ namespace Dim
+ @[reducible] def inv (a : Dim) : Dim := ⟨a.den, a.num⟩
+ /-- The name is there for error messages; the prime identifies the unit. -/
+ @[reducible] def base (_name : String) (prime : Nat) : Dim := ⟨prime, 1⟩
+-/-- The unit of one member of a set, such as one product. Opaque: all that is
+-known about it is that it equals itself. -/
+-opaque member (family : String) (key : List String) : Dim
++/-- A fraction of positive numbers in lowest terms: what a unit must be for units
++to cancel. -/
++structure Proper (d : Dim) : Prop where
++  lowest : Nat.Coprime d.num d.den
++  numPos : 0 < d.num
++  denPos : 0 < d.den
++
++private opaque memberUnit (family : String) (key : List String) : { d : Dim // Proper d } :=
++  ⟨⟨1, 1⟩, Nat.gcd_self 1, Nat.one_pos, Nat.one_pos⟩
++
++/-- The unit of one member of a set, such as one product. All that is known about
++it is that it is a unit and that it equals itself. -/
++@[reducible] def member (family : String) (key : List String) : Dim := (memberUnit family key).val
++
++/-! `Is d n m` says that the unit `d` has the value `n / m`. `canon%` builds
++these proofs, so the kernel checks every cancellation. -/
++structure Is (d : Dim) (n m : Nat) : Prop extends Proper d where
++  topPos : 0 < n
++  bottomPos : 0 < m
++  value : d.num * m = n * d.den
++
++theorem Is.self {d : Dim} (h : Proper d) : Is d d.num d.den :=
++  ⟨h, h.numPos, h.denPos, rfl⟩
++
++theorem Is.member (family : String) (key : List String) :
++    Is (Dim.member family key) (Dim.member family key).num (Dim.member family key).den :=
++  .self (memberUnit family key).property
++
++theorem Is.base (name : String) {prime : Nat} (h : 0 < prime) : Is (Dim.base name prime) prime 1 :=
++  .self ⟨Nat.gcd_one_right prime, h, Nat.one_pos⟩
++
++theorem Is.one : Is Dim.one 1 1 := .self ⟨Nat.gcd_self 1, Nat.one_pos, Nat.one_pos⟩
++
++theorem Is.inv {a : Dim} {n m : Nat} (h : Is a n m) : Is (Dim.inv a) m n := by
++  refine ⟨⟨h.lowest.symm, h.denPos, h.numPos⟩, h.bottomPos, h.topPos, ?_⟩
++  show a.den * n = m * a.num
++  rw [Nat.mul_comm a.den, Nat.mul_comm m, h.value]
++
++theorem Is.mul {a b : Dim} {n m n' m' : Nat} (ha : Is a n m) (hb : Is b n' m') :
++    Is (Dim.mul a b) (n * n') (m * m') := by
++  have topPos : 0 < a.num * b.num := Nat.mul_pos ha.numPos hb.numPos
++  have bottomPos : 0 < a.den * b.den := Nat.mul_pos ha.denPos hb.denPos
++  have gPos : 0 < Nat.gcd (a.num * b.num) (a.den * b.den) := Nat.gcd_pos_of_pos_left _ topPos
++  refine ⟨⟨Nat.coprime_div_gcd_div_gcd gPos, ?_, ?_⟩, Nat.mul_pos ha.topPos hb.topPos,
++    Nat.mul_pos ha.bottomPos hb.bottomPos, ?_⟩
++  · exact Nat.div_pos (Nat.le_of_dvd topPos (Nat.gcd_dvd_left _ _)) gPos
++  · exact Nat.div_pos (Nat.le_of_dvd bottomPos (Nat.gcd_dvd_right _ _)) gPos
++  · show a.num * b.num / _ * (m * m') = n * n' * (a.den * b.den / _)
++    have whole : a.num * b.num * (m * m') = n * n' * (a.den * b.den) := by
++      calc a.num * b.num * (m * m') = (a.num * m) * (b.num * m') := by ac_rfl
++        _ = (n * a.den) * (n' * b.den) := by rw [ha.value, hb.value]
++        _ = n * n' * (a.den * b.den) := by ac_rfl
++    rw [Nat.div_mul_right_comm (Nat.gcd_dvd_left _ _), whole,
++      Nat.mul_div_assoc _ (Nat.gcd_dvd_right _ _)]
++
++/-- Two units with the same value are the same unit. -/
++theorem Is.unique {a b : Dim} {n m n' m' : Nat} (ha : Is a n m) (hb : Is b n' m')
++    (same : n * m' = n' * m) : a = b := by
++  have cross : a.num * b.den = b.num * a.den := by
++    apply Nat.eq_of_mul_eq_mul_right (Nat.mul_pos ha.bottomPos hb.bottomPos)
++    calc a.num * b.den * (m * m') = (a.num * m) * (b.den * m') := by ac_rfl
++      _ = (n * a.den) * (b.den * m') := by rw [ha.value]
++      _ = (n * m') * (a.den * b.den) := by ac_rfl
++      _ = (n' * m) * (a.den * b.den) := by rw [same]
++      _ = (n' * b.den) * (a.den * m) := by ac_rfl
++      _ = (b.num * m') * (a.den * m) := by rw [hb.value]
++      _ = b.num * a.den * (m * m') := by ac_rfl
++  have num : a.num = b.num := Nat.dvd_antisymm
++    (ha.lowest.dvd_of_dvd_mul_right ⟨b.den, cross.symm⟩)
++    (hb.lowest.dvd_of_dvd_mul_right ⟨a.den, cross⟩)
++  have den : a.den = b.den := by
++    rw [← num] at cross
++    exact (Nat.eq_of_mul_eq_mul_left ha.numPos cross).symm
++  cases a; cases b; simp_all
+ end Dim
+ 
+ /-- A quantity in unit `d`. -/
+@@ -73,9 +144,9 @@ instance [SameNat d.num d.den] : OfScientific (Q d Float) :=
+   ⟨fun m s e => ⟨Float.ofScientific m s e⟩⟩
+ end Q
+ 
+-/-- Rename a quantity's unit. Only `canon%` uses this, after checking that both
+-names have the same factors. -/
+-def recast {a α} (d : Dim) (x : Q a α) : Q d α := ⟨x.val⟩
++/-- Write a quantity's unit another way. It needs a proof that the two are the
++same unit, which the kernel checks. -/
++def recast {a α} (d : Dim) (x : Q a α) (_same : a = d) : Q d α := ⟨x.val⟩
+ 
+ instance : ToInt (Q Dim.one Float) := ⟨fun x => ToInt.int x.val⟩
+ instance : Summable (Q d Float) := { zero := 0 }
+diff --git a/README.md b/README.md
+index 6381504..0f9d1cb 100644
+--- a/README.md
++++ b/README.md
+@@ -94,9 +94,14 @@ applied to another's quantity, apples cannot be added to grams of rice, and
+ revenue cannot skip the exchange rate. `Tests/Units.lean` checks that such
+ models are rejected. A new product or country is only new data.
+ 
+-`uom[p]` is an opaque dimension, so `canon%` (in `AMPL/Syntax.lean`) cancels it
+-symbolically while elaborating. That step is trusted: the kernel does not check
+-the cancellation. Fixed units are handled as before.
++`uom[p]` is an opaque dimension, known only to be a fraction of positive numbers
++in lowest terms. `canon%` (in `AMPL/Syntax.lean`) finds the cancelled form and
++proves it equal to the original. The kernel checks that proof, so a mistake in
++`canon%` stops the build instead of mixing units. Fixed units are handled as
++before.
++
++Sets are types: a member of `ORIG` cannot be used where one of `DEST` belongs,
++including when slicing a set of pairs.
+ 
+ Open ends: a per-member unit needs binders of the form `i in S` and takes no
+ `default`, and its mismatch errors are harder to read than those for fixed units.
+diff --git a/Tests/Units.lean b/Tests/Units.lean
+index c376a47..1367b48 100644
+--- a/Tests/Units.lean
++++ b/Tests/Units.lean
+@@ -126,6 +126,12 @@ model perMember where
+   param a {k in K} [cur[k]];
+   maximize Z [USD]: sum {k in K} a[k];
+ 
++-- a pair slice needs members of the right sets
++#rejects model m where
++  set ORIG; set DEST; set LINKS within {ORIG, DEST};
++  var x {(i,j) in LINKS} >= 0;
++  subject to C {j in DEST}: sum {(j,k) in LINKS} x[j,k] <= 1;
++
+ def main : IO Unit := do
+   let data := Data.parse "set P := a; param rate := a 2; param price := a 3; param fx := 1.35;
+     param hours := 10; param share := a 1;"
+-- 
+2.43.0
+
