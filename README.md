@@ -1,8 +1,24 @@
 # AMPL in Lean 4
 
-The five AMPL book examples from CppUtils26/src/Examples/AMPL, followed by a
-companion study, `export`, in which units depend on the data: every product has
-its own unit and every country its own currency.
+If you come from Lean or type theory: this embeds a subset of the AMPL modelling
+language in Lean 4 with macros. A `model` block elaborates to a program that
+reads its data and builds a linear or mixed-integer program. Every quantity is
+indexed by its unit, so dimensional analysis is done by type checking. The
+indices range from declared units, encoded as fractions of primes that Lean can
+evaluate, to units that depend on set members known only when the data is read,
+which are opaque and cancelled symbolically.
+
+If you write software for a living: optimisation models answer questions such as
+what to make, where to ship it and whom to assign. They are full of numbers in
+different units, and a solver will happily add tons to hours. Here you write the
+model in a notation close to AMPL, and a mismatch of units stops the build,
+before any data is read or solver run. The data stays in plain `.dat` files and
+the [HiGHS](https://highs.dev) solver does the solving.
+
+The repository holds the five AMPL book examples from
+CppUtils26/src/Examples/AMPL, followed by a companion study, `export`, in which
+units depend on the data: every product has its own unit and every country its
+own currency.
 
 In plain terms, units as dependent types are units created at run time. A new
 product in the `.dat` file brings its own unit with it, and the model needs no
