@@ -3,7 +3,53 @@ import AMPL.Units
 
 /-! AMPL's model language as Lean syntax. -/
 namespace AMPL
-open Lean Elab Term
+open Lean Elab Term Meta
+
+/-! ### Cancelling units that depend on a set member
+
+`(USD / uom[p]) * uom[p]` cannot be evaluated, because `uom[p]` is unknown.
+`canon%` cancels it symbolically. Units without members are left alone. -/
+
+private partial def factors (d : Expr) (power : Int) (acc : Array (Expr × Int)) :
+    Array (Expr × Int) :=
+  match d.consumeMData.getAppFnArgs with
+  | (``Dim.mul, #[a, b]) => factors b power (factors a power acc)
+  | (``Dim.inv, #[a]) => factors a (-power) acc
+  | (``Dim.one, #[]) => acc
+  | _ => match acc.findIdx? (·.1 == d) with
+    | some i => acc.modify i fun (a, n) => (a, n + power)
+    | none => acc.push (d, power)
+
+private def canonical (d : Expr) : MetaM Expr := do
+  let sorted := (factors d 1 #[]).qsort fun a b => toString a.1 < toString b.1
+  let mut parts : Array Expr := #[]
+  for (atom, n) in sorted do
+    let one ← if n < 0 then mkAppM ``Dim.inv #[atom] else pure atom
+    for _ in [0:n.natAbs] do parts := parts.push one
+  let some first := parts[0]? | return mkConst ``Dim.one
+  (parts.extract 1 parts.size).foldlM (fun a b => mkAppM ``Dim.mul #[a, b]) first
+
+syntax (name := canonUnit) "canon% " term:max : term
+
+@[term_elab canonUnit] def elabCanon : TermElab := fun stx type? => do
+  let inner : Term := ⟨stx.getArg 1⟩
+  let e ← elabTerm inner none
+  synthesizeSyntheticMVars
+  let type ← instantiateMVars (← inferType e)
+  let e ← match type.consumeMData.getAppFnArgs with
+    | (``AMPL.Q, #[d, _]) =>
+      if d.hasExprMVar || (d.find? (·.isConstOf ``Dim.member)).isNone then pure e
+      else mkAppM ``AMPL.recast #[← canonical d, e]
+    | _ => pure e
+  ensureHasType type? e
+
+/-- Put every product and quotient into canonical units. -/
+private def cancelling (s : Syntax) : MacroM Syntax :=
+  s.rewriteBottomUpM fun t => do
+    if t.getKind == `«term_*_» || t.getKind == `«term_/_» then
+      let product : Term := ⟨t⟩
+      return (← `(canon% $product)).raw
+    else return t
 
 declare_syntax_cat amplBinder
 syntax ident " in " term : amplBinder
@@ -35,6 +81,7 @@ syntax "=" : amplRel
 
 declare_syntax_cat amplStmt (behavior := symbol)
 syntax &"unit" ident ";" : amplStmt
+syntax &"unit" ident "{" ident "}" ";" : amplStmt
 syntax &"set" ident ";" : amplStmt
 syntax &"set" ident " := " amplBinder ";" : amplStmt
 syntax &"set" ident &"within" "{" ident "," ident "}" ";" : amplStmt
@@ -101,7 +148,7 @@ macro_rules
       let list ← match cond, inner with
         | some c, true => `(List.filter (fun $pat => $(← condition c)) $list)
         | _, _ => pure list
-      acc ← `(AMPL.total $list (fun $pat => $acc))
+      acc ← `(AMPL.total $list (fun $pat => canon% ($acc)))
       inner := false
     pure acc
 
@@ -159,6 +206,29 @@ private def curried (doms : Array Term) (leaf : Term → MacroM Term) : MacroM T
     acc ← `(AMPL.Domain.build $d (fun $k:ident => $acc))
   pure acc
 
+/-- Does the unit mention one of the names the indexing binds? -/
+private def dependsOn (unit : Term) (ix : Option (TSyntax `amplIndexing)) : Bool :=
+  let names : Array Name := match ix with
+    | none => #[]
+    | some stx => (stx.raw.getArg 1).getSepArgs.filterMap fun b =>
+      if (b.getArg 0).isIdent then some (b.getArg 0).getId else none
+  (unit.raw.find? fun s => s.isIdent && names.contains s.getId).isSome
+
+/-- Like `curried`, but with a result type that may depend on the members. -/
+private def dependent (ix : Option (TSyntax `amplIndexing))
+    (leaf : Term → MacroM Term) : MacroM Term := do
+  let some stx := ix | Macro.throwUnsupported
+  let binders ← (stx.raw.getArg 1).getSepArgs.mapM fun b => do
+    match (⟨b⟩ : TSyntax `amplBinder) with
+    | `(amplBinder| $x:ident in $lo:term .. $hi:term) => pure (x, ← `(AMPL.range $lo $hi))
+    | `(amplBinder| $x:ident in $s:term) => pure (x, s)
+    | _ => Macro.throwErrorAt b "a per-member unit needs binders of the form `i in S`"
+  let keys ← binders.mapM fun (x, _) => `(AMPL.Key.key $x)
+  let mut acc ← leaf (← joined keys)
+  for (x, s) in binders.reverse do
+    acc ← `(fun ($x : AMPL.Elem $s) => $acc)
+  pure acc
+
 private def arity (doms : Array Term) : MacroM Term := do
   doms.foldlM (fun a d => `($a + AMPL.width $d)) (← `(0))
 
@@ -182,6 +252,9 @@ private def unitTerm (u : Option Term) : MacroM Term :=
 private def statement (units : Array String) (s : TSyntax `amplStmt) : MacroM (Array (TSyntax `doElem)) := do
   let str (i : Ident) : StrLit := quote i.getId.toString
   match s with
+  | `(amplStmt| unit $n:ident {$s:ident} ;) =>
+    return #[← `(doElem| let $n:ident : (i : AMPL.Elem $s) →
+      AMPL.Q (AMPL.Dim.member $(str n) (AMPL.Key.key i)) Float := fun _ => ⟨1⟩)]
   | `(amplStmt| unit $n:ident ;) =>
     let some i := units.findIdx? (· == n.getId.toString) | Macro.throwUnsupported
     let prime : NumLit := quote (nthPrime i)
@@ -200,6 +273,9 @@ private def statement (units : Array String) (s : TSyntax `amplStmt) : MacroM (A
     let doms ← domains ix
     let dflt ← match d with | some d => `(some (AMPL.strip $unit $d)) | none => `(none)
     let ar ← arity doms
+    let perMember := dependsOn unit ix
+    if perMember && d.isSome then
+      Macro.throwError "`default` is not supported with a per-member unit"
     let table := mkIdentFrom n (n.getId.appendAfter "_table")
     let fetch ← `(doElem| let $table:ident ← AMPL.getTable $(str n) $ar $dflt)
     -- `full` holds exactly the indexing set: a read outside it gives NaN
@@ -211,7 +287,8 @@ private def statement (units : Array String) (s : TSyntax `amplStmt) : MacroM (A
           AMPL.require (($table).1.contains $key || ($table).2.isSome)
             ("no value for " ++ AMPL.label $(str n) $key)
           $full:ident := ($full).insert $key (($table).1.getD $key (($table).2.getD 0)))
-    let value ← curried doms fun key => `(AMPL.tag $unit (($vals).getD $key (0.0/0.0)))
+    let leaf := fun key : Term => `(AMPL.tag $unit (($vals).getD $key (0.0/0.0)))
+    let value ← if perMember then dependent ix leaf else curried doms leaf
     let mut out := #[fetch, ← `(doElem| let mut $full:ident : AMPL.Table := {}), fill,
       ← `(doElem| let $vals:ident := $full), ← `(doElem| let $n:ident := $value)]
     for a in attrs do
@@ -230,8 +307,9 @@ private def statement (units : Array String) (s : TSyntax `amplStmt) : MacroM (A
   | `(amplStmt| var $n:ident $[$ix:amplIndexing]? $[[$u:term]]? $attrs:amplAttr* ;) =>
     let unit ← unitTerm u
     let doms ← domains ix
-    let value ← curried doms fun key =>
+    let leaf := fun key : Term =>
       `(AMPL.tag $unit (AMPL.LinExpr.var (AMPL.label $(str n) $key)))
+    let value ← if dependsOn unit ix then dependent ix leaf else curried doms leaf
     let mut lo ← `(none)
     let mut hi ← `(none)
     let mut int ← `(false)
@@ -270,7 +348,7 @@ macro_rules
       | _ => none
     unless units.toList.eraseDups.length == units.size do
       Macro.throwError "a unit is declared twice"
-    for s in stmts do body := body ++ (← statement units s)
+    for s in stmts do body := body ++ (← statement units ⟨← cancelling s⟩)
     body := body.push (← `(doElem| pure ()))
     `(def $name : AMPL.Model := do $[$body:doElem]*)
 

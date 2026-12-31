@@ -63,6 +63,9 @@ attribute [instance] Domain.key
   elems d := d.elems
   build _ f := fun i j => f [i.name, j.name]
 
+/-- The type of the members of an indexing set. -/
+abbrev Elem {σ} [Domain σ] (_ : σ) := Domain.Elem σ
+
 /-- `name[k1,k2]`, used to identify columns, rows and data entries. -/
 def label (name : String) (key : List String) : String :=
   if key.isEmpty then name else s!"{name}[{",".intercalate key}]"

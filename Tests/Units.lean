@@ -102,6 +102,30 @@ model cancelling where
   unit ton;
   unit ton;
 
+-- per-member units cancel only against the same member
+model perMember where
+  unit USD; set P; unit u {P};
+  param q {p in P} [u[p]] >= 0; param c {p in P} [USD / u[p]] >= 0;
+  var x {p in P} [u[p]] >= 0, <= q[p];
+  check {p in P}: c[p] * q[p] >= 0 [USD];
+  maximize Z [USD]: sum {p in P} c[p] * x[p];
+  subject to C {p in P}: x[p] <= q[p];
+
+-- quantities of different members cannot be added
+#rejects model m where
+  set P; unit u {P}; param q {p in P} [u[p]];
+  check: sum {p in P} q[p] >= 0;
+-- one member's price on another member's quantity
+#rejects model m where
+  unit USD; set P; unit u {P};
+  param q {p in P} [u[p]]; param c {p in P} [USD / u[p]];
+  check {p in P, r in P}: c[p] * q[r] >= 0 [USD];
+-- a price without its exchange rate
+#rejects model m where
+  unit USD; set K; unit cur {K};
+  param a {k in K} [cur[k]];
+  maximize Z [USD]: sum {k in K} a[k];
+
 def main : IO Unit := do
   let data := Data.parse "set P := a; param rate := a 2; param price := a 3; param fx := 1.35;
     param hours := 10; param share := a 1;"

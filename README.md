@@ -1,12 +1,20 @@
 # AMPL in Lean 4
 
-The five AMPL book examples from CppUtils26/src/Examples/AMPL.
+The five AMPL book examples from CppUtils26/src/Examples/AMPL, followed by a
+companion study, `export`, in which units depend on the data: every product has
+its own unit and every country its own currency.
+
+In plain terms, units as dependent types are units created at run time. A new
+product in the `.dat` file brings its own unit with it, and the model needs no
+change and no rebuild. Yet the compiler has already checked that the model never
+mixes it with the unit of another product.
 
 Needs elan (the toolchain is pinned in `lean-toolchain`) and the `highs`
 executable on PATH, or named by the `HIGHS` environment variable.
 
     lake build
     lake exe transp3      # also multmip1 multmip3 steelpl2 sched
+    lake exe export       # the companion study
 
 Run from this folder: data is read from `data/*.dat`.
 
@@ -41,6 +49,43 @@ has every unit, and other numbers need one (`100000 [USD/h]`), including a
 `.dat` files hold plain numbers, read in the declared units, and the solution is
 reported in them too. There is no conversion between units: `ton` and `kg` are
 unrelated unless a model multiplies by a `param` of unit `kg/ton`.
+
+## A companion study: units that depend on the data
+
+Classic AMPL models give a whole indexed parameter one unit. Sales across
+countries do not fit: apples are counted singly and rice in grams, and each
+country prices in its own currency. `Examples/Export.lean` decides where to sell
+limited stock:
+
+```lean
+  unit USD;
+  set COUNTRY;
+  set PROD;
+  unit cur {COUNTRY};
+  unit uom {PROD};
+
+  param price {k in COUNTRY, p in PROD} [cur[k] / uom[p]] >= 0;
+  param fx {k in COUNTRY} [USD / cur[k]] > 0;
+  var Sell {k in COUNTRY, p in PROD} [uom[p]] >= 0, <= demand[k,p];
+
+  maximize Revenue [USD]:
+    sum {k in COUNTRY, p in PROD} fx[k] * price[k,p] * Sell[k,p];
+```
+
+Here the types are dependent in earnest: the unit of `price[k,p]` mentions `k`
+and `p`, which come from the `.dat` file. So one product's price cannot be
+applied to another's quantity, apples cannot be added to grams of rice, and
+revenue cannot skip the exchange rate. `Tests/Units.lean` checks that such
+models are rejected. A new product or country is only new data.
+
+`uom[p]` is an opaque dimension, so `canon%` (in `AMPL/Syntax.lean`) cancels it
+symbolically while elaborating. That step is trusted: the kernel does not check
+the cancellation. Fixed units are handled as before.
+
+Open ends: a per-member unit needs binders of the form `i in S` and takes no
+`default`, and its mismatch errors are harder to read than those for fixed units.
+
+## Files
 
 - `AMPL/Syntax.lean`: the model language
 - `AMPL/Core.lean`: sets, parameters, linear expressions

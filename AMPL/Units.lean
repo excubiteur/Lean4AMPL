@@ -11,6 +11,7 @@ over a list of exponents. -/
 structure Dim where
   num : Nat
   den : Nat
+  deriving Inhabited
 
 namespace Dim
 @[reducible] def one : Dim := ⟨1, 1⟩
@@ -19,6 +20,9 @@ namespace Dim
 @[reducible] def inv (a : Dim) : Dim := ⟨a.den, a.num⟩
 /-- The name is there for error messages; the prime identifies the unit. -/
 @[reducible] def base (_name : String) (prime : Nat) : Dim := ⟨prime, 1⟩
+/-- The unit of one member of a set, such as one product. Opaque: all that is
+known about it is that it equals itself. -/
+opaque member (family : String) (key : List String) : Dim
 end Dim
 
 /-- A quantity in unit `d`. -/
@@ -68,6 +72,10 @@ instance [SameNat d.num d.den] : OfNat (Q d Float) 1 := ⟨⟨1⟩⟩
 instance [SameNat d.num d.den] : OfScientific (Q d Float) :=
   ⟨fun m s e => ⟨Float.ofScientific m s e⟩⟩
 end Q
+
+/-- Rename a quantity's unit. Only `canon%` uses this, after checking that both
+names have the same factors. -/
+def recast {a α} (d : Dim) (x : Q a α) : Q d α := ⟨x.val⟩
 
 instance : ToInt (Q Dim.one Float) := ⟨fun x => ToInt.int x.val⟩
 instance : Summable (Q d Float) := { zero := 0 }

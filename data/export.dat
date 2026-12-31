@@ -1,0 +1,13 @@
+# Invented figures. Apples are counted singly, rice in grams.
+set COUNTRY := SG MY AU;
+set PROD := APPLE RICE;
+param stock := APPLE 100  RICE 5000;
+param fx := SG 0.75  MY 0.23  AU 0.66;
+param demand:  APPLE  RICE :=
+          SG     60   2000
+          MY     80   4000
+          AU     50   2000 ;
+param price:   APPLE  RICE :=
+          SG   0.80   0.0045
+          MY   2.50   0.012
+          AU   0.70   0.005 ;
