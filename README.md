@@ -4,9 +4,8 @@ If you come from Lean or type theory: this embeds a subset of the AMPL modelling
 language in Lean 4 with macros. A `model` block elaborates to a program that
 reads its data and builds a linear or mixed-integer program. Every quantity is
 indexed by its unit, so dimensional analysis is done by type checking. The
-indices range from declared units, encoded as fractions of primes that Lean can
-evaluate, to units that depend on set members known only when the data is read,
-which are opaque and cancelled symbolically.
+indices range from declared units to units that depend on set members known
+only when the data is read.
 
 If you write software for a living: optimisation models answer questions such as
 what to make, where to ship it and whom to assign. They are full of numbers in
@@ -94,17 +93,39 @@ applied to another's quantity, apples cannot be added to grams of rice, and
 revenue cannot skip the exchange rate. `Tests/Units.lean` checks that such
 models are rejected. A new product or country is only new data.
 
-`uom[p]` is an opaque dimension, known only to be a fraction of positive numbers
-in lowest terms. `canon%` (in `AMPL/Syntax.lean`) finds the cancelled form and
-proves it equal to the original. The kernel checks that proof, so a mistake in
-`canon%` stops the build instead of mixing units. Fixed units are handled as
-before.
+A unit is a function from atoms (`ton`, or `uom` of one product) to integer
+exponents (`AMPL/Units.lean`), so units cancel by integer arithmetic. The model
+macros translate syntax into ordinary Lean functions, and Lean's type checker
+does the checking. One step needs more: a sum of `price[p] * sold[p]` has no
+type until each product is reduced, so `unit%` (in `AMPL/Syntax.lean`) writes
+the exponents of each product in a fixed order. The kernel checks the rewrite.
 
 Sets are types: a member of `ORIG` cannot be used where one of `DEST` belongs,
 including when slicing a set of pairs.
 
 Open ends: a per-member unit needs binders of the form `i in S` and takes no
 `default`, and its mismatch errors are harder to read than those for fixed units.
+
+## Indexing
+
+Every read of a `param`, `var`, indexed set or per-member unit needs a proof
+that the index is in the set. A model that could read outside an index set does
+not compile.
+
+```
+cost {LINKS}      ... {i in ORIG, j in DEST} cost[i,j]     rejected: need not be a link
+a {1..n}          ... {t in 1..n} a[t-1]                   rejected: a[0] when t = 1
+Inv {PROD, 0..T}  ... {p in PROD, t in 1..T} Inv[p,t-1]    accepted
+```
+
+The proofs come from the binders, from membership in a parent set for a set
+declared `within` it, and from linear arithmetic over range bounds. The limits of
+an integer scalar, such as `param T integer > 0;`, are checked when the data is
+loaded and then used in those proofs. A `check` does not supply one, and neither
+does anything non-linear.
+
+What the data itself must satisfy (members of the declared sets, a value for
+every member, the restrictions and checks) is still verified when it is loaded.
 
 ## Files
 

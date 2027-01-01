@@ -52,7 +52,7 @@ private def toLP (b : Build) (relax : Bool) : Except String String := do
   for c in b.cols do ids := ids.insert c.name ids.size
   let linear (e : LinExpr) : Except String String := do
     if e.const.isNaN || e.terms.any (·.2.isNaN) then
-      throw "a parameter was read outside its index set"
+      throw "a coefficient or constant is not a number"
     let mut sum : Std.HashMap Nat Float := {}
     for (v, a) in e.terms do
       let some i := ids[v]? | throw s!"{v} is outside the variable's index set"

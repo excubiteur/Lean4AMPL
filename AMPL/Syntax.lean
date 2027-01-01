@@ -5,10 +5,11 @@ import AMPL.Units
 namespace AMPL
 open Lean Elab Term Meta
 
-/-! ### Cancelling units that depend on a set member
+/-! ### The one type-directed step
 
-`(USD / uom[p]) * uom[p]` cannot be evaluated, because `uom[p]` is unknown.
-`canon%` cancels it symbolically. Units without members are left alone. -/
+A sum of `price[p] * sold[p]` has no type until each product is reduced to one
+unit, and Lean does not cancel units by unfolding. `unit%` rewrites a unit in a
+fixed order. Lean's kernel checks the rewriting, by `ampl_unit`. -/
 
 private partial def factors (d : Expr) (power : Int) (acc : Array (Expr × Int)) :
     Array (Expr × Int) :=
@@ -29,55 +30,24 @@ private def canonical (d : Expr) : MetaM Expr := do
   let some first := parts[0]? | return mkConst ``Dim.one
   (parts.extract 1 parts.size).foldlM (fun a b => mkAppM ``Dim.mul #[a, b]) first
 
-/-- The value of a unit, with a proof of `Dim.Is` for it. -/
-private partial def evaluate (d : Expr) : MetaM Expr := do
-  match d.consumeMData.getAppFnArgs with
-  | (``Dim.mul, #[a, b]) => mkAppM ``Dim.Is.mul #[← evaluate a, ← evaluate b]
-  | (``Dim.inv, #[a]) => mkAppM ``Dim.Is.inv #[← evaluate a]
-  | (``Dim.one, #[]) => return mkConst ``Dim.Is.one
-  | (``Dim.member, #[family, key]) => mkAppM ``Dim.Is.member #[family, key]
-  | (``Dim.base, #[name, prime]) =>
-    mkAppM ``Dim.Is.base #[name, ← mkDecideProof (← mkAppM ``LT.lt #[mkNatLit 0, prime])]
-  | _ => throwError "cannot cancel the unit {d}"
+syntax (name := unitNormal) "unit% " term:max : term
 
-/-- A kernel-checkable proof that two ways of writing a unit agree. -/
-private def proveSame (d e : Expr) : TermElabM Expr := do
-  let left ← evaluate d
-  let right ← evaluate e
-  let values (proof : Expr) : MetaM (Expr × Expr) := do
-    let type ← instantiateMVars (← inferType proof)
-    let #[_, n, m] := type.getAppArgs | throwError "unexpected unit proof"
-    return (n, m)
-  let (n, m) ← values left
-  let (n', m') ← values right
-  let goal ← mkEq (← mkMul n m') (← mkMul n' m)
-  let same ← elabTermEnsuringType (← `(by ac_rfl)) (some goal)
-  synthesizeSyntheticMVars
-  mkAppM ``Dim.Is.unique #[left, right, ← instantiateMVars same]
-
-syntax (name := canonUnit) "canon% " term:max : term
-
-@[term_elab canonUnit] def elabCanon : TermElab := fun stx type? => do
+@[term_elab unitNormal] def elabUnitNormal : TermElab := fun stx type? => do
   let inner : Term := ⟨stx.getArg 1⟩
   let e ← elabTerm inner none
-  synthesizeSyntheticMVars
+  -- settle bare numerals too, as in `1 / rate`, so the unit is known
+  synthesizeSyntheticMVarsNoPostponing
   let type ← instantiateMVars (← inferType e)
   let e ← match type.consumeMData.getAppFnArgs with
-    | (``AMPL.Q, #[d, _]) =>
-      if d.hasExprMVar || (d.find? (·.isConstOf ``Dim.member)).isNone then pure e
+    | (``AMPL.Q, #[d, _]) => do
+      let canon ← canonical d
+      if d.hasExprMVar || canon == d then pure e
       else
-        let canon ← canonical d
-        mkAppM ``AMPL.recast #[canon, e, ← proveSame d canon]
+        let same ← elabTermEnsuringType (← `(by ampl_unit)) (some (← mkEq d canon))
+        synthesizeSyntheticMVars
+        mkAppM ``AMPL.recast #[canon, e, ← instantiateMVars same]
     | _ => pure e
   ensureHasType type? e
-
-/-- Put every product and quotient into canonical units. -/
-private def cancelling (s : Syntax) : MacroM Syntax :=
-  s.rewriteBottomUpM fun t => do
-    if t.getKind == `«term_*_» || t.getKind == `«term_/_» then
-      let product : Term := ⟨t⟩
-      return (← `(canon% $product)).raw
-    else return t
 
 declare_syntax_cat amplBinder
 syntax ident " in " term : amplBinder
@@ -123,15 +93,24 @@ syntax &"subject" &"to" ident (amplIndexing)? ": " term:51 amplRel term:51 ";" :
 
 scoped syntax:66 "sum " amplIndexing ppSpace term:67 : term
 scoped syntax:max (priority := high) term:max noWs "[" term,+ "]" : term
-scoped syntax:max "<<" term:76,+ ";" term:76,+ ">>" ppSpace term:max : term
+scoped syntax:max (name := piecewiseTerm) "<<" term:76,+ ";" term:76,+ ">>" ppSpace term:max : term
 /-- A number with a unit, e.g. `100000 [USD/h]`. -/
 scoped syntax:max num " [" term "]" : term
 scoped syntax:max scientific " [" term "]" : term
 /-- `loop` over an indexing expression, inside a `do` block. -/
 syntax (name := boundSlice) "amplSlice% " ident ident ident : term
 
+/-- Put every product and quotient into canonical units. -/
+private def cancelling (s : Syntax) : MacroM Syntax :=
+  s.rewriteBottomUpM fun t => do
+    if t.getKind == `«term_*_» || t.getKind == `«term_/_» || t.getKind == ``piecewiseTerm then
+      let product : Term := ⟨t⟩
+      return (← `(unit% $product)).raw
+    else return t
+
 macro_rules
-  | `($a[$is,*]) => is.getElems.foldlM (β := Term) (fun f i => `($f $i)) ⟨a⟩
+  | `($a[$is,*]) =>
+    is.getElems.foldlM (β := Term) (fun f i => `($f $i (by ampl_mem))) ⟨a⟩
   | `(<< $bs,* ; $ss,* >> $x) => `(AMPL.quantityPiecewise [$bs,*] [$ss,*] $x)
   | `($n:num [$u]) => `(AMPL.tag $u (OfNat.ofNat $n : Float))
   | `($n:scientific [$u]) => `(AMPL.tag $u ($n : Float))
@@ -141,26 +120,47 @@ macro_rules
   match stx with
   | `(amplSlice% $i $j $set) =>
     let lctx ← getLCtx
-    let mut list ← `(AMPL.Pairs.elems $set)
+    let mut list ← `(List.attach (AMPL.Domain.elems $set))
     if (lctx.findFromUserName? i.getId).isSome then
-      list ← `(List.filter (fun p => AMPL.sameMember p.1 $i) $list)
+      list ← `(List.filter (fun q => AMPL.sameMember q.val.1 $i) $list)
     if (lctx.findFromUserName? j.getId).isSome then
-      list ← `(List.filter (fun p => AMPL.sameMember p.2 $j) $list)
+      list ← `(List.filter (fun q => AMPL.sameMember q.val.2 $j) $list)
     elabTerm list type?
   | _ => throwUnsupportedSyntax
 
-/-- The list of elements a binder ranges over, and the pattern it binds. -/
-private def split (b : TSyntax `amplBinder) : MacroM (Term × Term) := do
+/-- One binder of an indexing expression: the set it ranges over, its members
+each with a proof of membership, and the names it binds. -/
+private structure Bound where
+  set : Term
+  list : Term
+  names : Array Ident
+  values : Array Term
+
+/-- `q` is the fresh name of a member with its proof. -/
+private def split (b : TSyntax `amplBinder) (q : Ident) : MacroM Bound := do
+  let value ← `(Subtype.val $q)
+  let all (d : Term) : MacroM Term := `(List.attach (AMPL.Domain.elems $d))
+  let one (d : Term) (x : Array Ident) : MacroM Bound := do
+    pure ⟨d, ← all d, x, x.map fun _ => value⟩
   match b with
-  | `(amplBinder| $x:ident in $lo:term .. $hi:term) =>
-    pure (← `(AMPL.Range.elems (AMPL.range $lo $hi)), x)
-  | `(amplBinder| $x:ident in $s:term) => pure (← `(AMPL.Domain.elems $s), x)
+  | `(amplBinder| $x:ident in $lo:term .. $hi:term) => one (← `(AMPL.range $lo $hi)) #[x]
+  | `(amplBinder| $x:ident in $s:term) => one s #[x]
   | `(amplBinder| ($i:ident, $j:ident) in $s:ident) =>
-    pure (← `(amplSlice% $i $j $s), ← `(($i, $j)))
-  | _ => Macro.throwErrorAt b "expected `i in S`"
+    pure ⟨s, ← `(amplSlice% $i $j $s), #[i, j],
+      #[← `(Prod.fst (Subtype.val $q)), ← `(Prod.snd (Subtype.val $q))]⟩
+  | `(amplBinder| $lo:term .. $hi:term) => one (← `(AMPL.range $lo $hi)) #[]
+  | `(amplBinder| $s:term) => one s #[]
+  | _ => Macro.throwUnsupported
+
+/-- Bring the names and the membership proof of a binder into scope. -/
+private def Bound.scope (b : Bound) (q : Ident) (body : Term) : MacroM Term := do
+  let mut acc ← `(have := AMPL.Domain.mem $(b.set) (Subtype.val $q) (Subtype.property $q); $body)
+  for (x, v) in (b.names.zip b.values).reverse do
+    acc ← `(let $x:ident := $v; $acc)
+  pure acc
 
 private def condition : TSyntax `amplCond → MacroM Term
-  | `(amplCond| $x:ident in $s:term) => `(List.contains $s $x)
+  | `(amplCond| $x:ident in $s:term) => `(AMPL.has $s $x)
   | `(amplCond| $c:term) => `(decide $c)
   | _ => Macro.throwUnsupported
 
@@ -171,16 +171,22 @@ macro_rules
     let bs := bs.getElems
     let mut acc := body
     let mut inner := true
-    for b in bs.reverse do
-      let (list, pat) ← split b
+    for _h : n in [0:bs.size] do
+      let m := bs.size - 1 - n
+      let some b := bs[m]? | Macro.throwUnsupported
+      let q := mkIdentFrom b (← Macro.addMacroScope (Name.mkSimple s!"ampl_q{m}"))
+      let bound ← split b q
       let list ← match cond, inner with
-        | some c, true => `(List.filter (fun $pat => $(← condition c)) $list)
-        | _, _ => pure list
-      acc ← `(AMPL.total $list (fun $pat => canon% ($acc)))
+        | some c, true =>
+          let test ← bound.scope q (← condition c)
+          `(List.filter (fun $q => $test) $(bound.list))
+        | _, _ => pure bound.list
+      let inside ← bound.scope q (← `(unit% ($acc)))
+      acc ← `(AMPL.total $list (fun $q => $inside))
       inner := false
     pure acc
 
-/-- Wrap `body` in one `for` loop per binder. Returns the loops and the key. -/
+/-- Wrap `body` in one `for` loop per binder. It is given the key of each. -/
 private def loops (ix : Option (TSyntax `amplIndexing))
     (body : Array Term → MacroM (TSyntax `doElem)) : MacroM (TSyntax `doElem) := do
   let binders : Array (TSyntax `amplBinder) ← match ix with
@@ -188,24 +194,22 @@ private def loops (ix : Option (TSyntax `amplIndexing))
     | some stx => match stx with
       | `(amplIndexing| {$bs,* $[: $_]?}) => pure bs.getElems
       | _ => Macro.throwUnsupported
-  let mut parts : Array (Term × Term) := #[]
+  let mut parts : Array (Ident × Bound) := #[]
   let mut keys : Array Term := #[]
   for h : n in [0:binders.size] do
     let b := binders[n]'h.upper
-    let dummy := mkIdentFrom b (Name.mkSimple s!"ampl_key{n}")
-    let (list, pat) ← match b with
-      | `(amplBinder| $_:ident in $_:term .. $_:term) => split b
-      | `(amplBinder| $_:ident in $_:term) => split b
-      | `(amplBinder| ($_:ident, $_:ident) in $_:ident) => split b
-      | `(amplBinder| $lo:term .. $hi:term) =>
-        pure (← `(AMPL.Range.elems (AMPL.range $lo $hi)), (dummy : Term))
-      | `(amplBinder| $s:term) => pure (← `(AMPL.Domain.elems $s), (dummy : Term))
-      | _ => Macro.throwUnsupported
-    parts := parts.push (list, pat)
-    keys := keys.push (← `(AMPL.Key.key $pat))
+    let q := mkIdentFrom b (← Macro.addMacroScope (Name.mkSimple s!"ampl_q{n}"))
+    parts := parts.push (q, ← split b q)
+    keys := keys.push (← `(AMPL.Key.key (Subtype.val $q)))
   let mut acc ← body keys
-  for (list, pat) in parts.reverse do
-    acc ← `(doElem| for $pat:term in $list do $acc:doElem)
+  for (q, bound) in parts.reverse do
+    for (x, v) in (bound.names.zip bound.values).reverse do
+      acc ← `(doElem| do
+        let $x:ident := $v
+        $acc:doElem)
+    acc ← `(doElem| for $q:ident in $(bound.list) do
+      have := AMPL.Domain.mem $(bound.set) (Subtype.val $q) (Subtype.property $q)
+      $acc:doElem)
   pure acc
 
 private def joined (keys : Array Term) : MacroM Term :=
@@ -254,7 +258,7 @@ private def dependent (ix : Option (TSyntax `amplIndexing))
   let keys ← binders.mapM fun (x, _) => `(AMPL.Key.key $x)
   let mut acc ← leaf (← joined keys)
   for (x, s) in binders.reverse do
-    acc ← `(fun ($x : AMPL.Elem $s) => $acc)
+    acc ← `(fun ($x : AMPL.Elem $s) (_ : AMPL.Domain.Mem $s $x) => $acc)
   pure acc
 
 private def arity (doms : Array Term) : MacroM Term := do
@@ -266,27 +270,20 @@ private def relation : TSyntax `amplRel → MacroM Term
   | `(amplRel| =) => `(AMPL.Rel.eq)
   | _ => Macro.throwUnsupported
 
-private def nthPrime (i : Nat) : Nat :=
-  let primes := (List.range 1000).filter fun n =>
-    n ≥ 2 && (List.range (n - 2)).all fun k => n % (k + 2) != 0
-  primes.getD i 0
-
 /-- The unit of a declaration; without `[...]` it is dimensionless. -/
 private def unitTerm (u : Option Term) : MacroM Term :=
   match u with
   | some u => pure u
   | none => `(AMPL.one)
 
-private def statement (units : Array String) (s : TSyntax `amplStmt) : MacroM (Array (TSyntax `doElem)) := do
+private def statement (s : TSyntax `amplStmt) : MacroM (Array (TSyntax `doElem)) := do
   let str (i : Ident) : StrLit := quote i.getId.toString
   match s with
   | `(amplStmt| unit $n:ident {$s:ident} ;) =>
-    return #[← `(doElem| let $n:ident : (i : AMPL.Elem $s) →
-      AMPL.Q (AMPL.Dim.member $(str n) (AMPL.Key.key i)) Float := fun _ => ⟨1⟩)]
+    return #[← `(doElem| let $n:ident : (i : AMPL.Elem $s) → AMPL.Domain.Mem $s i →
+      AMPL.Q (AMPL.Dim.base $(str n) (AMPL.Key.key i)) Float := fun _ _ => ⟨1⟩)]
   | `(amplStmt| unit $n:ident ;) =>
-    let some i := units.findIdx? (· == n.getId.toString) | Macro.throwUnsupported
-    let prime : NumLit := quote (nthPrime i)
-    return #[← `(doElem| let $n:ident : AMPL.Q (AMPL.Dim.base $(str n) $prime) Float := ⟨1⟩)]
+    return #[← `(doElem| let $n:ident : AMPL.Q (AMPL.Dim.base $(str n) []) Float := ⟨1⟩)]
   | `(amplStmt| set $n:ident ;) =>
     return #[← `(doElem| let $n:ident ← AMPL.getSet $(str n))]
   | `(amplStmt| set $n:ident := $r:amplBinder ;) =>
@@ -301,14 +298,11 @@ private def statement (units : Array String) (s : TSyntax `amplStmt) : MacroM (A
     let doms ← domains ix
     let dflt ← match d with | some d => `(some (AMPL.strip $unit $d)) | none => `(none)
     let ar ← arity doms
-    let perMember := dependsOn unit ix
-    if perMember && d.isSome then
-      Macro.throwError "`default` is not supported with a per-member unit"
-    let table := mkIdentFrom n (n.getId.appendAfter "_table")
+    let table := mkIdentFrom n (← Macro.addMacroScope (n.getId.appendAfter "_table"))
     let fetch ← `(doElem| let $table:ident ← AMPL.getTable $(str n) $ar $dflt)
-    -- `full` holds exactly the indexing set: a read outside it gives NaN
-    let full := mkIdentFrom n (n.getId.appendAfter "_full")
-    let vals := mkIdentFrom n (n.getId.appendAfter "_values")
+    -- `full` holds exactly the indexing set, and reads need a proof of membership
+    let full := mkIdentFrom n (← Macro.addMacroScope (n.getId.appendAfter "_full"))
+    let vals := mkIdentFrom n (← Macro.addMacroScope (n.getId.appendAfter "_values"))
     let fill ← loops ix fun keys => do
       let key ← joined keys
       `(doElem| do
@@ -316,6 +310,9 @@ private def statement (units : Array String) (s : TSyntax `amplStmt) : MacroM (A
             ("no value for " ++ AMPL.label $(str n) $key)
           $full:ident := ($full).insert $key (($table).1.getD $key (($table).2.getD 0)))
     let leaf := fun key : Term => `(AMPL.tag $unit (($vals).getD $key (0.0/0.0)))
+    let perMember := dependsOn unit ix
+    if perMember && d.isSome then
+      Macro.throwError "`default` is not supported with a per-member unit"
     let value ← if perMember then dependent ix leaf else curried doms leaf
     let mut out := #[fetch, ← `(doElem| let mut $full:ident : AMPL.Table := {}), fill,
       ← `(doElem| let $vals:ident := $full), ← `(doElem| let $n:ident := $value)]
@@ -331,6 +328,19 @@ private def statement (units : Array String) (s : TSyntax `amplStmt) : MacroM (A
           | _ => Macro.throwUnsupported
         `(doElem| AMPL.require $ok
             ("restriction violated: " ++ AMPL.label $(str n) $(← joined keys))))
+    -- an integer scalar may bound a range, so keep its limits as proofs
+    if ix.isNone && attrs.any (fun a => ((unattr a).raw.getArg 0).getAtomVal == "integer") then
+      for a in attrs do
+        let fact ← match unattr a with
+          | `(amplBound| >= $e) => pure (some (← `(AMPL.ToInt.int $e ≤ AMPL.ToInt.int $n)))
+          | `(amplBound| > $e) => pure (some (← `(AMPL.ToInt.int $e < AMPL.ToInt.int $n)))
+          | _ => pure none
+        if let some fact := fact then
+          let proof := mkIdentFrom n (← Macro.addMacroScope (n.getId.appendAfter "_bound"))
+          let message : StrLit := quote s!"restriction violated: {n.getId}"
+          let checked ← `(AMPL.ensure ($fact) $message)
+          out := out.push (← `(doElem| let $proof:ident ← $checked:term))
+          out := out.push (← `(doElem| have := PLift.down $proof))
     return out
   | `(amplStmt| var $n:ident $[$ix:amplIndexing]? $[[$u:term]]? $attrs:amplAttr* ;) =>
     let unit ← unitTerm u
@@ -371,12 +381,7 @@ scoped syntax (name := modelCmd) "model " ident " where" amplStmt* : command
 macro_rules
   | `(model $name where $stmts*) => do
     let mut body : Array (TSyntax `doElem) := #[]
-    let units := stmts.filterMap fun s => match s with
-      | `(amplStmt| unit $n:ident ;) => some n.getId.toString
-      | _ => none
-    unless units.toList.eraseDups.length == units.size do
-      Macro.throwError "a unit is declared twice"
-    for s in stmts do body := body ++ (← statement units ⟨← cancelling s⟩)
+    for s in stmts do body := body ++ (← statement ⟨← cancelling s⟩)
     body := body.push (← `(doElem| pure ()))
     `(def $name : AMPL.Model := do $[$body:doElem]*)
 

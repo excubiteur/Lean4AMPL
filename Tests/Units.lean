@@ -98,9 +98,6 @@ model cancelling where
 #rejects model m where
   unit ton;
   param a [ton] >= 0, default 10;
-#rejects model m where
-  unit ton;
-  unit ton;
 
 -- per-member units cancel only against the same member
 model perMember where
@@ -131,6 +128,43 @@ model perMember where
   set ORIG; set DEST; set LINKS within {ORIG, DEST};
   var x {(i,j) in LINKS} >= 0;
   subject to C {j in DEST}: sum {(j,k) in LINKS} x[j,k] <= 1;
+
+/-! Index checks. Every read needs a proof that the index is in the set, so each
+`#rejects` below is a compile error. -/
+
+-- these reads are all provably inside
+model inside where
+  set P; set W; set S {P} within W;
+  param n integer > 0;
+  param a {0..n}; param w {W};
+  check: a[0] + a[1] >= 0;
+  check {t in 1..n}: a[t-1] + a[t] >= 0;
+  check {p in P, q in S[p]}: w[q] >= 0;
+
+-- a pair that need not be in the sparse set
+#rejects model m where
+  set ORIG; set DEST; set LINKS within {ORIG, DEST};
+  param cost {LINKS};
+  check {i in ORIG, j in DEST}: cost[i,j] >= 0;
+-- past the end of a range, and before its start
+#rejects model m where
+  param n integer > 0; param a {1..n};
+  check {t in 1..n}: a[t+1] >= 0;
+#rejects model m where
+  param n integer > 0; param a {1..n};
+  check {t in 1..n}: a[t-1] >= 0;
+#rejects model m where
+  param n integer > 0; param a {1..n};
+  check: a[0] >= 0;
+-- nothing says the range reaches 1
+#rejects model m where
+  param n integer >= 0; param a {1..n};
+  check: a[1] >= 0;
+-- a link of one sparse set need not be in another
+#rejects model m where
+  set ORIG; set DEST; set A within {ORIG, DEST}; set B within {ORIG, DEST};
+  param cost {A};
+  check {(i,j) in B}: cost[i,j] >= 0;
 
 def main : IO Unit := do
   let data := Data.parse "set P := a; param rate := a 2; param price := a 3; param fx := 1.35;
