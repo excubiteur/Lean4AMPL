@@ -42,6 +42,7 @@ settle the numeric type where nothing else does, as in `x <= 1`. -/
 @[default_instance 50] instance (n : Nat) : OfNat (Q Dim.one Float) (n + 2) := ⟨⟨(n + 2).toFloat⟩⟩
 @[default_instance 50] instance instZeroQ : OfNat (Q d Float) 0 := ⟨⟨0⟩⟩
 instance : OfNat (Q d LinExpr) 0 := ⟨⟨{}⟩⟩
+instance (n : Nat) : OfNat (Q Dim.one LinExpr) (n + 1) := ⟨⟨{ const := (n + 1).toFloat }⟩⟩
 @[default_instance 50] instance : OfScientific (Q Dim.one Float) := ⟨fun m s e => ⟨Float.ofScientific m s e⟩⟩
 
 instance : LE (Q d Float) := ⟨fun x y => x.val ≤ y.val⟩
@@ -58,6 +59,7 @@ instance [HMul Float α γ] : HMul Float (Q d α) (Q d γ) := ⟨fun k x => ⟨k
 instance [HMul α Float γ] : HMul (Q d α) Float (Q d γ) := ⟨fun x k => ⟨x.val * k⟩⟩
 instance [HDiv α Float γ] : HDiv (Q d α) Float (Q d γ) := ⟨fun x k => ⟨x.val / k⟩⟩
 
+instance [HSub α Float γ] : HSub (Q Dim.one α) Nat (Q Dim.one γ) := ⟨fun x k => ⟨x.val - k.toFloat⟩⟩
 @[default_instance 50] instance : OfNat (Q Dim.one Float) 1 := ⟨⟨1⟩⟩
 end Q
 
@@ -81,6 +83,9 @@ def checkRel {d} (l : Q d Float) (rel : Rel) (r : Q d Float) : Bool := holds l.v
 def constrain {d α β} [ToLin α] [ToLin β] (name : String) (l : Q d α) (rel : Rel)
     (r : Q d β) : ModelM Unit :=
   addRow name l.val rel r.val
+
+def objective {d α} [ToLin α] (maximize : Bool) (e : Q d α) : ModelM Unit :=
+  setObjective maximize (ToLin.lin e.val)
 
 def column {d} (_u : Q d Float) (name : String) (lo hi : Option (Q d Float))
     (integer : Bool) : ModelM Unit :=

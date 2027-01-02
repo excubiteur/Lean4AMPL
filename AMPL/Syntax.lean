@@ -391,10 +391,10 @@ private def statement (s : TSyntax `amplStmt) : MacroM (Array (TSyntax `doElem))
     return #[← loops ix fun _ => `(doElem| AMPL.require (AMPL.checkRel $l $rel $e) "check failed")]
   | `(amplStmt| minimize $_:ident $[[$u:term]]? : $e ;) =>
     let e ← match u with | some u => `(AMPL.expect $u $e) | none => pure e
-    return #[← `(doElem| AMPL.setObjective false ($e).val)]
+    return #[← `(doElem| AMPL.objective false $e)]
   | `(amplStmt| maximize $_:ident $[[$u:term]]? : $e ;) =>
     let e ← match u with | some u => `(AMPL.expect $u $e) | none => pure e
-    return #[← `(doElem| AMPL.setObjective true ($e).val)]
+    return #[← `(doElem| AMPL.objective true $e)]
   | `(amplStmt| subject to $n:ident $[$ix:amplIndexing]? : $l $r:amplRel $e ;) =>
     let rel ← relation r
     return #[← loops ix fun keys => do

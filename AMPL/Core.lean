@@ -248,8 +248,8 @@ def indexedSet {σ ε} [Domain σ ε] (name : String) (index : σ) (within : ASe
 
 /-- Every value the data gives must be for a member of the indexing set, or a
 mistyped key would leave the default in place. -/
-def requireKnown (name : String) (given full : Table) : ModelM Unit := do
-  for k in given.keys do
+def requireKnown (name : String) (supplied full : Table) : ModelM Unit := do
+  for k in supplied.keys do
     require (full.contains k) s!"{label name k} is not in the indexing set"
 
 /-- A restriction on the data, as a proof that later indexing can use. -/

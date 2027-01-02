@@ -69,7 +69,9 @@ def instantiate (model : Model) (data : Data) : Except String Build := do
 
 private def toLP (b : Build) (relax : Bool) : Except String String := do
   let mut ids : Std.HashMap String Nat := {}
-  for c in b.cols do ids := ids.insert c.name ids.size
+  for (c, i) in b.cols.toList.zipIdx do
+    if ids.contains c.name then throw s!"two columns are named {c.name}"
+    ids := ids.insert c.name i
   let linear (e : LinExpr) : Except String String := do
     if e.const.isNaN || e.terms.any (·.2.isNaN) then
       throw "a coefficient or constant is not a number"
