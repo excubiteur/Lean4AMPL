@@ -30,6 +30,19 @@ private def canonical (d : Expr) : MetaM Expr := do
   let some first := parts[0]? | return mkConst ``Dim.one
   (parts.extract 1 parts.size).foldlM (fun a b => mkAppM ``Dim.mul #[a, b]) first
 
+/-- `e` with its unit in canonical form, if it is a quantity. -/
+private def normalised (e : Expr) : TermElabM Expr := do
+  let type ← instantiateMVars (← inferType e)
+  match type.consumeMData.getAppFnArgs with
+  | (``AMPL.Q, #[d, _]) =>
+    let canon ← canonical d
+    if d.hasExprMVar || canon == d then pure e
+    else
+      let same ← elabTermEnsuringType (← `(by ampl_unit)) (some (← mkEq d canon))
+      synthesizeSyntheticMVars
+      mkAppM ``AMPL.recast #[canon, e, ← instantiateMVars same]
+  | _ => pure e
+
 syntax (name := unitNormal) "unit% " term:max : term
 
 @[term_elab unitNormal] def elabUnitNormal : TermElab := fun stx type? => do
@@ -37,17 +50,18 @@ syntax (name := unitNormal) "unit% " term:max : term
   let e ← elabTerm inner none
   -- settle bare numerals too, as in `1 / rate`, so the unit is known
   synthesizeSyntheticMVarsNoPostponing
-  let type ← instantiateMVars (← inferType e)
-  let e ← match type.consumeMData.getAppFnArgs with
-    | (``AMPL.Q, #[d, _]) => do
-      let canon ← canonical d
-      if d.hasExprMVar || canon == d then pure e
-      else
-        let same ← elabTermEnsuringType (← `(by ampl_unit)) (some (← mkEq d canon))
-        synthesizeSyntheticMVars
-        mkAppM ``AMPL.recast #[canon, e, ← instantiateMVars same]
-    | _ => pure e
-  ensureHasType type? e
+  ensureHasType type? (← normalised e)
+
+/-! A read of an indexed `param` or `var` puts the members into the unit, which
+can take it out of the canonical order: `a[q,p]` against `a[p,q]` with a unit
+`u[p] * u[q]`. So each read is normalised too. Unlike `unit%`, this forces no
+pending elaboration, which would fix the type of a bare numeral nearby. -/
+syntax (name := unitRead) "unitRead% " term:max : term
+
+@[term_elab unitRead] def elabUnitRead : TermElab := fun stx type? => do
+  let inner : Term := ⟨stx.getArg 1⟩
+  let e ← elabTerm inner none
+  ensureHasType type? (← normalised e)
 
 declare_syntax_cat amplBinder
 syntax ident " in " term : amplBinder
@@ -109,8 +123,9 @@ private def cancelling (s : Syntax) : MacroM Syntax :=
     else return t
 
 macro_rules
-  | `($a[$is,*]) =>
-    is.getElems.foldlM (β := Term) (fun f i => `($f $i (by ampl_mem))) ⟨a⟩
+  | `($a[$is,*]) => do
+    let read ← is.getElems.foldlM (β := Term) (fun f i => `($f $i (by ampl_mem))) ⟨a⟩
+    `(unitRead% ($read))
   | `(<< $bs,* ; $ss,* >> $x) => `(AMPL.quantityPiecewise [$bs,*] [$ss,*] $x)
   | `($n:num [$u]) => `(AMPL.tag $u (OfNat.ofNat $n : Float))
   | `($n:scientific [$u]) => `(AMPL.tag $u ($n : Float))
@@ -186,14 +201,18 @@ macro_rules
       inner := false
     pure acc
 
-/-- Wrap `body` in one `for` loop per binder. It is given the key of each. -/
+/-- The binders and the condition of an indexing expression. -/
+private def indexing (ix : Option (TSyntax `amplIndexing)) :
+    MacroM (Array (TSyntax `amplBinder) × Option (TSyntax `amplCond)) := do
+  let some stx := ix | return (#[], none)
+  let `(amplIndexing| {$bs,* $[: $cond]?}) := stx | Macro.throwUnsupported
+  return (bs.getElems, cond)
+
+/-- Wrap `body` in one `for` loop per binder, skipping what fails the condition.
+`body` is given the key of each binder. -/
 private def loops (ix : Option (TSyntax `amplIndexing))
     (body : Array Term → MacroM (TSyntax `doElem)) : MacroM (TSyntax `doElem) := do
-  let binders : Array (TSyntax `amplBinder) ← match ix with
-    | none => pure #[]
-    | some stx => match stx with
-      | `(amplIndexing| {$bs,* $[: $_]?}) => pure bs.getElems
-      | _ => Macro.throwUnsupported
+  let (binders, cond) ← indexing ix
   let mut parts : Array (Ident × Bound) := #[]
   let mut keys : Array Term := #[]
   for h : n in [0:binders.size] do
@@ -202,6 +221,9 @@ private def loops (ix : Option (TSyntax `amplIndexing))
     parts := parts.push (q, ← split b q)
     keys := keys.push (← `(AMPL.Key.key (Subtype.val $q)))
   let mut acc ← body keys
+  if let some c := cond then
+    let test ← condition c
+    acc ← `(doElem| if $test:term then $acc:doElem)
   for (q, bound) in parts.reverse do
     for (x, v) in (bound.names.zip bound.values).reverse do
       acc ← `(doElem| do
@@ -217,11 +239,13 @@ private def joined (keys : Array Term) : MacroM Term :=
     let nil ← `(([] : List String))
     keys.foldlM (fun (a k : Term) => `($a ++ $k)) nil
 
-/-- The domains of an indexing expression, for building `param`s and `var`s. -/
+/-- The domains of an indexing expression, for building `param`s and `var`s.
+Those do not support a condition. -/
 private def domains (ix : Option (TSyntax `amplIndexing)) : MacroM (Array Term) := do
-  let some stx := ix | return #[]
-  let `(amplIndexing| {$bs,* $[: $_]?}) := stx | Macro.throwUnsupported
-  bs.getElems.mapM fun b => do
+  let (binders, cond) ← indexing ix
+  if let some c := cond then
+    Macro.throwErrorAt c "a condition is supported only in `sum`, `subject to` and `check`"
+  binders.mapM fun b => do
     match b with
     | `(amplBinder| $lo:term .. $hi:term) => `(AMPL.range $lo $hi)
     | `(amplBinder| $_:ident in $lo:term .. $hi:term) => `(AMPL.range $lo $hi)
@@ -314,7 +338,8 @@ private def statement (s : TSyntax `amplStmt) : MacroM (Array (TSyntax `doElem))
     if perMember && d.isSome then
       Macro.throwError "`default` is not supported with a per-member unit"
     let value ← if perMember then dependent ix leaf else curried doms leaf
-    let mut out := #[fetch, ← `(doElem| let mut $full:ident : AMPL.Table := {}), fill,
+    let known ← `(doElem| AMPL.requireKnown $(str n) ($table).1 $full:ident)
+    let mut out := #[fetch, ← `(doElem| let mut $full:ident : AMPL.Table := {}), fill, known,
       ← `(doElem| let $vals:ident := $full), ← `(doElem| let $n:ident := $value)]
     for a in attrs do
       out := out.push (← loops ix fun keys => do

@@ -37,11 +37,12 @@ instance [HDiv α β γ] : HDiv (Q a α) (Q b β) (Q (Dim.mul a (Dim.inv b)) γ)
 instance [Add α] : Add (Q d α) := ⟨fun x y => ⟨x.val + y.val⟩⟩
 instance [Neg α] : Neg (Q d α) := ⟨fun x => ⟨-x.val⟩⟩
 
-/-- A bare number is dimensionless; `0` has every unit. -/
-instance (n : Nat) : OfNat (Q Dim.one Float) (n + 2) := ⟨⟨(n + 2).toFloat⟩⟩
+/-- A bare number is dimensionless; `0` has every unit. The default instances
+settle the numeric type where nothing else does, as in `x <= 1`. -/
+@[default_instance 50] instance (n : Nat) : OfNat (Q Dim.one Float) (n + 2) := ⟨⟨(n + 2).toFloat⟩⟩
 @[default_instance 50] instance instZeroQ : OfNat (Q d Float) 0 := ⟨⟨0⟩⟩
 instance : OfNat (Q d LinExpr) 0 := ⟨⟨{}⟩⟩
-instance : OfScientific (Q Dim.one Float) := ⟨fun m s e => ⟨Float.ofScientific m s e⟩⟩
+@[default_instance 50] instance : OfScientific (Q Dim.one Float) := ⟨fun m s e => ⟨Float.ofScientific m s e⟩⟩
 
 instance : LE (Q d Float) := ⟨fun x y => x.val ≤ y.val⟩
 instance : LT (Q d Float) := ⟨fun x y => x.val < y.val⟩
@@ -57,7 +58,7 @@ instance [HMul Float α γ] : HMul Float (Q d α) (Q d γ) := ⟨fun k x => ⟨k
 instance [HMul α Float γ] : HMul (Q d α) Float (Q d γ) := ⟨fun x k => ⟨x.val * k⟩⟩
 instance [HDiv α Float γ] : HDiv (Q d α) Float (Q d γ) := ⟨fun x k => ⟨x.val / k⟩⟩
 
-instance : OfNat (Q Dim.one Float) 1 := ⟨⟨1⟩⟩
+@[default_instance 50] instance : OfNat (Q Dim.one Float) 1 := ⟨⟨1⟩⟩
 end Q
 
 /-- Write a quantity's unit another way. It needs a proof that the two are the

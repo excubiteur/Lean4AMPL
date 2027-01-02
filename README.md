@@ -34,7 +34,8 @@ executable on PATH, or named by the `HIGHS` environment variable.
 Run from this folder: data is read from `data/*.dat`.
 
 `lake build` also checks the unit rules; `lake exe units` solves a model that
-uses them.
+uses them. `lake exe runtime` tests conditions, piecewise terms and the data
+reader.
 
 ## Units of measure
 
@@ -126,6 +127,16 @@ does anything non-linear.
 
 What the data itself must satisfy (members of the declared sets, a value for
 every member, the restrictions and checks) is still verified when it is loaded.
+
+A condition, as in `{i in S : i > 1}`, works in `sum`, `subject to` and `check`,
+and is a compile error elsewhere. It does not help to prove an index is in its
+set.
+
+## Data
+
+The data is read strictly. It is an error to give a value or member twice, to
+give a key outside the indexing set, to leave a row incomplete or a statement
+without its `;`, or to include a statement the model does not read.
 
 ## Files
 

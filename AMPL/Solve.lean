@@ -31,21 +31,41 @@ private def lower (b : Build) : Except String Build := do
   let mut b := b
   let mut obj := { b.objective with pws := [] }
   for (p, i) in b.objective.pws.zipIdx do
+    if p.nested then throw "piecewise-linear terms cannot be nested"
+    unless p.slopes.length == p.breaks.length + 1 do
+      throw "a piecewise-linear term needs one more slope than breakpoints"
+    unless (p.breaks.zip (p.breaks.drop 1)).all (fun (x, y) => x ≤ y) do
+      throw "breakpoints of a piecewise-linear term are not in nondecreasing order"
     unless (if b.maximize then p.coef ≤ 0 else p.coef ≥ 0) &&
         (p.slopes.zip (p.slopes.drop 1)).all (fun (x, y) => x ≤ y) do
       throw "piecewise-linear term is not convex in the direction of optimisation"
     let z := s!"_pw{i}"
     b := { b with cols := b.cols.push ⟨z, -1.0/0.0, 1.0/0.0, false⟩ }
-    let mut c : Float := 0
+    -- each segment is `slope * t + cut`, where the first passes through zero
+    let mut cut : Float := 0
     let mut prev : Float := p.slopes.headD 0
-    for (s, brk) in p.slopes.zip (0 :: p.breaks) do
-      c := c + (prev - s) * brk
+    let mut segments : Array (Float × Float) := #[(prev, 0)]
+    for (s, brk) in (p.slopes.drop 1).zip p.breaks do
+      cut := cut + (prev - s) * brk
       prev := s
+      segments := segments.push (s, cut)
+    -- the maximum of the segments at zero, to be subtracted: zero at zero
+    let atZero := segments.foldl (fun m (_, c) => if c > m then c else m) (0 : Float)
+    for (s, c) in segments do
       let body : LinExpr :=
-        ⟨(z, 1) :: p.arg.map (fun (v, a) => (v, -s * a)), -c, []⟩
+        ⟨(z, 1) :: p.arg.map (fun (v, a) => (v, -s * a)), -(s * p.argConst + c - atZero), []⟩
       b := { b with rows := b.rows.push ⟨"_pwrow", body, .ge⟩ }
     obj := obj.add { terms := [(z, p.coef)] }
   return { b with objective := obj }
+
+/-- Run `model` on `data`. Every statement of the data must be read. -/
+def instantiate (model : Model) (data : Data) : Except String Build := do
+  unless data.unterminated.isEmpty do
+    throw s!"data statement not terminated by ';': {data.unterminated.take 4}"
+  let (_, b) ← model.run { data }
+  if let some s := data.unused b.askedSets b.askedParams then
+    throw s!"data not used by the model: {s}"
+  lower b
 
 private def toLP (b : Build) (relax : Bool) : Except String String := do
   let mut ids : Std.HashMap String Nat := {}
@@ -113,8 +133,7 @@ private def readSolution (b : Build) (text : String) : Solution := Id.run do
 /-- Instantiate `model` on `data` and solve it with the `highs` executable. -/
 def solve (model : Model) (data : Data) (relax : Bool := false) : IO Solution := do
   let built := do
-    let (_, b) ← model.run { data }
-    let b ← lower b
+    let b ← instantiate model data
     pure (b, ← toLP b relax)
   let (b, lp) ← IO.ofExcept (built.mapError IO.userError)
   IO.FS.withTempDir fun dir => do

@@ -120,6 +120,9 @@ structure Piecewise where
   breaks : List Float
   slopes : List Float
   arg : List (String × Float)
+  argConst : Float
+  /-- The argument itself had a piecewise term, which is not supported. -/
+  nested : Bool
 
 structure LinExpr where
   terms : List (String × Float) := []
@@ -161,7 +164,7 @@ def total [Summable α] (l : List ι) (f : ι → α) : α :=
 
 /-- AMPL's `<<breakpoints; slopes>> x`, zero at zero. -/
 def piecewise (breaks slopes : List Float) (x : LinExpr) : LinExpr :=
-  { pws := [⟨1, breaks, slopes, x.terms⟩] }
+  { pws := [⟨1, breaks, slopes, x.terms, x.const, !x.pws.isEmpty⟩] }
 
 inductive Rel | le | ge | eq
 
@@ -182,6 +185,9 @@ structure Build where
   rows : Array Row := #[]
   objective : LinExpr := {}
   maximize : Bool := false
+  /-- What the model has asked of the data, to find statements it never read. -/
+  askedSets : List (String × List String) := []
+  askedParams : List String := []
 
 abbrev Model := StateT Build (Except String) Unit
 abbrev ModelM := StateT Build (Except String)
@@ -189,12 +195,18 @@ abbrev ModelM := StateT Build (Except String)
 def require (ok : Bool) (msg : String) : ModelM Unit :=
   if ok then pure () else throw msg
 
+def setData (name : String) (key : List String) (arity : Nat) :
+    ModelM (List (List String)) := do
+  modify fun b => { b with askedSets := (name, key) :: b.askedSets }
+  let ts ← (← get).data.set name key arity
+  pure ts
+
 def getSet (s : String) : ModelM (ASet s) := do
-  let ts ← (← get).data.set s [] 1
+  let ts ← setData s [] 1
   pure ⟨ts.map fun t => ⟨t.headD ""⟩⟩
 
 def getPairs (name : String) (a : ASet x) (b : ASet y) : ModelM (Pairs x y) := do
-  let ts ← (← get).data.set name [] 2
+  let ts ← setData name [] 2
   let ps ← ts.mapM fun
     | [i, j] => do
       require (a.elems.contains ⟨i⟩ && b.elems.contains ⟨j⟩) s!"{name}: ({i},{j}) out of range"
@@ -204,7 +216,7 @@ def getPairs (name : String) (a : ASet x) (b : ASet y) : ModelM (Pairs x y) := d
 
 def getMembers (name : String) (key : List String) (within : ASet s) :
     ModelM (ASubset within) := do
-  let ts ← (← get).data.set name key 1
+  let ts ← setData name key 1
   let found ← ts.mapM fun t => do
     let i : Idx s := ⟨t.headD ""⟩
     if h : i ∈ within.elems then pure (⟨i, h⟩ : { x // x ∈ within.elems })
@@ -222,6 +234,7 @@ def width {σ} [Width σ] (_ : σ) : Nat := Width.width σ
 
 def getTable (name : String) (arity : Nat) (dflt : Option Float) :
     ModelM (Table × Option Float) := do
+  modify fun b => { b with askedParams := name :: b.askedParams }
   let (t, d) ← (← get).data.param name arity
   pure (t, d <|> dflt)
 
@@ -232,6 +245,12 @@ def indexedSet {σ ε} [Domain σ ε] (name : String) (index : σ) (within : ASe
     let k := Key.key i
     m := m.insert k (← getMembers name k within)
   pure (Domain.build index fun k => m.getD k ⟨[], by simp⟩)
+
+/-- Every value the data gives must be for a member of the indexing set, or a
+mistyped key would leave the default in place. -/
+def requireKnown (name : String) (given full : Table) : ModelM Unit := do
+  for k in given.keys do
+    require (full.contains k) s!"{label name k} is not in the indexing set"
 
 /-- A restriction on the data, as a proof that later indexing can use. -/
 def ensure (p : Prop) [Decidable p] (msg : String) : ModelM (PLift p) :=
